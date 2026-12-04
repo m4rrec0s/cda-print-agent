@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"math/rand"
 	"net"
 	"net/http"
 	"sync"
@@ -41,6 +42,10 @@ type WSMessage struct {
 	Version         string            `json:"version,omitempty"`
 	DownloadURL     string            `json:"downloadUrl,omitempty"`
 	ReleaseNotes    string            `json:"releaseNotes,omitempty"`
+	SHA256          string            `json:"sha256,omitempty"`
+	Signature       string            `json:"signature,omitempty"`
+	Status          string            `json:"status,omitempty"`
+	JobIDs          []string          `json:"jobIds,omitempty"`
 	FileIndex       int               `json:"fileIndex,omitempty"`
 	FileStatus      string            `json:"fileStatus,omitempty"`
 	Timestamp       string            `json:"timestamp,omitempty"`
@@ -72,6 +77,27 @@ type WebSocketManager struct {
 
 var wsManager *WebSocketManager
 var printExecutionMu sync.Mutex
+
+const (
+	// maxInboundMessageBytes bounds server messages; PRINT_JOB carries only file metadata (backend caps at 1 MiB).
+	maxInboundMessageBytes = 4 << 20
+	reconnectBaseDelay     = 1 * time.Second
+	reconnectMaxDelay      = 60 * time.Second
+	queueHeartbeatInterval = 5 * time.Minute
+)
+
+// reconnectDelay returns an exponential backoff with equal jitter: half fixed, half random, capped.
+func reconnectDelay(attempt int) time.Duration {
+	delay := reconnectBaseDelay
+	for i := 0; i < attempt && delay < reconnectMaxDelay; i++ {
+		delay *= 2
+	}
+	if delay > reconnectMaxDelay {
+		delay = reconnectMaxDelay
+	}
+	half := delay / 2
+	return half + time.Duration(rand.Int63n(int64(half)+1))
+}
 
 func NewWebSocketManager(
 	url string,
@@ -203,6 +229,7 @@ func (wm *WebSocketManager) Connect() error {
 	wm.mu.Unlock()
 	wm.emitStatus(wm.ConnectionStatus())
 
+	conn.SetReadLimit(maxInboundMessageBytes)
 	conn.SetReadDeadline(time.Now().Add(90 * time.Second))
 	conn.SetPongHandler(func(string) error {
 		conn.SetReadDeadline(time.Now().Add(90 * time.Second))
@@ -235,8 +262,23 @@ func (wm *WebSocketManager) Connect() error {
 		log.Printf("event=sync_printer_config_failed error=%q", err.Error())
 	}
 	wm.syncPersistedTerminalStatuses()
+	wm.sendQueueHeartbeat()
 
 	return nil
+}
+
+// sendQueueHeartbeat reports jobs still queued/printing locally so the backend does not time them out.
+func (wm *WebSocketManager) sendQueueHeartbeat() {
+	if wm.jobStore == nil {
+		return
+	}
+	ids := wm.jobStore.activeJobIDs()
+	if len(ids) == 0 {
+		return
+	}
+	if err := wm.SendMessage(WSMessage{Type: "JOB_QUEUE_HEARTBEAT", JobIDs: ids}); err != nil {
+		log.Printf("event=queue_heartbeat_failed error=%q", err.Error())
+	}
 }
 
 func (wm *WebSocketManager) syncPersistedTerminalStatuses() {
@@ -335,6 +377,7 @@ func (wm *WebSocketManager) Stop() {
 }
 
 func (wm *WebSocketManager) readLoop(ctx context.Context) {
+	reconnectAttempt := 0
 	for {
 		select {
 		case <-wm.done:
@@ -346,14 +389,16 @@ func (wm *WebSocketManager) readLoop(ctx context.Context) {
 			select {
 			case <-wm.done:
 				return
-			case <-time.After(5 * time.Second):
+			case <-time.After(reconnectDelay(reconnectAttempt)):
 			}
 			runtime.EventsEmit(ctx, "ws:status", "connecting")
 			if err := wm.Connect(); err != nil {
-				log.Printf("event=websocket_reconnect_failed error=%q", err.Error())
+				reconnectAttempt++
+				log.Printf("event=websocket_reconnect_failed attempt=%d error=%q", reconnectAttempt, err.Error())
 				runtime.EventsEmit(ctx, "ws:status", "disconnected")
 				continue
 			}
+			reconnectAttempt = 0
 			runtime.EventsEmit(ctx, "ws:status", wm.ConnectionStatus())
 		}
 
@@ -396,6 +441,8 @@ func (wm *WebSocketManager) readLoop(ctx context.Context) {
 			wm.handleUpdateAvailable(ctx, msg)
 		case "GET_PAPER_SIZES":
 			wm.handleGetPaperSizes(ctx, msg)
+		case "STATUS_CONFIRMED":
+			wm.handleStatusConfirmed(msg)
 		}
 	}
 }
@@ -511,16 +558,32 @@ func (wm *WebSocketManager) handleDeviceRoleUpdate(ctx context.Context, msg WSMe
 	runtime.EventsEmit(ctx, "ws:status", wm.ConnectionStatus())
 }
 
+func (wm *WebSocketManager) handleStatusConfirmed(msg WSMessage) {
+	if wm.jobStore == nil || msg.JobID == "" {
+		return
+	}
+	if err := wm.jobStore.confirm(msg.JobID, msg.Status); err != nil {
+		log.Printf("event=status_confirm_persist_failed job_id=%s error=%q", msg.JobID, err.Error())
+	}
+}
+
 func (wm *WebSocketManager) handleUpdateAvailable(ctx context.Context, msg WSMessage) {
 	info := &VersionInfo{
 		Version:      msg.Version,
 		DownloadURL:  msg.DownloadURL,
 		ReleaseNotes: msg.ReleaseNotes,
+		SHA256:       msg.SHA256,
+		Signature:    msg.Signature,
 	}
 	if info.Version == "" || info.DownloadURL == "" {
 		log.Printf("event=update_available_invalid reason=missing_version_or_url")
 		return
 	}
+	if _, _, err := validateUpdateMetadata(*info); err != nil {
+		log.Printf("event=update_available_invalid reason=%q", err.Error())
+		return
+	}
+	rememberUpdate(*info)
 
 	log.Printf("event=update_available version=%s", info.Version)
 	runtime.EventsEmit(ctx, "app:update", info)
@@ -551,6 +614,14 @@ func (wm *WebSocketManager) handlePrintJob(ctx context.Context, msg WSMessage) {
 	}
 	if job.JobID == "" {
 		job.JobID = job.OrderID
+	}
+
+	if !isSafeJobID(job.JobID) {
+		log.Printf("event=print_job_invalid reason=unsafe_job_id")
+		if job.JobID != "" && len(job.JobID) <= 256 {
+			_ = wm.SendMessage(WSMessage{Type: "FAILED", JobID: job.JobID, Error: "jobId inválido"})
+		}
+		return
 	}
 
 	if job.OrderID == "" || job.CustomerName == "" || job.DriveFolderID == "" || len(job.Files) == 0 {
@@ -664,11 +735,17 @@ func (wm *WebSocketManager) processPersistedJob(ctx context.Context, jobID strin
 func (wm *WebSocketManager) startPingLoop(ctx context.Context) {
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
+	heartbeat := time.NewTicker(queueHeartbeatInterval)
+	defer heartbeat.Stop()
 
 	for {
 		select {
 		case <-wm.done:
 			return
+		case <-heartbeat.C:
+			if wm.IsConnected() {
+				wm.sendQueueHeartbeat()
+			}
 		case <-ticker.C:
 			wm.mu.RLock()
 			conn := wm.conn
