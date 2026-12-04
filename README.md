@@ -17,7 +17,7 @@ A app conecta automaticamente em `ws://localhost:3333/ws/print-agent` (configur�
 
 ## 📋 Funcionalidades
 
-- ✅ Conexão WebSocket com reconexão automática (5s)
+- ✅ Conexão WebSocket com reconexão automática (backoff exponencial até 60s)
 - ✅ Detecção de impressoras Windows (PowerShell)
 - ✅ Interface React com status e log de eventos
 - ✅ Janela frameless, always on top (400x500px)
