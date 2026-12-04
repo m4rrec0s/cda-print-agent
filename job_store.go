@@ -16,6 +16,8 @@ const (
 	jobStatusPrinted          = "PRINTED"
 	jobStatusFailed           = "FAILED"
 	localTerminalJobRetention = 90 * 24 * time.Hour
+	// Unconfirmed terminal statuses older than this are not resent on reconnect.
+	terminalStatusResendWindow = 24 * time.Hour
 )
 
 type persistedPrintJob struct {
@@ -25,6 +27,8 @@ type persistedPrintJob struct {
 	LastError      string    `json:"lastError,omitempty"`
 	CompletedFiles []int     `json:"completedFiles,omitempty"`
 	UpdatedAt      time.Time `json:"updatedAt"`
+	// ServerConfirmed is true once the backend acknowledged the current terminal status (STATUS_CONFIRMED).
+	ServerConfirmed bool `json:"serverConfirmed,omitempty"`
 }
 
 type printJobStore struct {
@@ -77,6 +81,7 @@ func (store *printJobStore) receive(job PrintJob) (persistedPrintJob, bool, erro
 		}
 		updated := existing
 		updated.Status = jobStatusReceived
+		updated.ServerConfirmed = false
 		updated.LastError = ""
 		updated.UpdatedAt = time.Now()
 		updated.Job = job
@@ -140,6 +145,7 @@ func (store *printJobStore) complete(jobID string, err error) error {
 	}
 	previous := entry
 	entry.UpdatedAt = time.Now()
+	entry.ServerConfirmed = false
 	if err != nil {
 		entry.Status = jobStatusFailed
 		entry.LastError = err.Error()
@@ -198,16 +204,56 @@ func (store *printJobStore) resumableJobs() []PrintJob {
 	return result
 }
 
+// terminalJobs returns terminal statuses that still need to be reported to the backend:
+// not yet confirmed by the server and recent enough to matter. There is a single entry per jobId,
+// so a FAILED entry is always the latest outcome for that job (a re-dispatch moves it back to RECEIVED).
 func (store *printJobStore) terminalJobs() []persistedPrintJob {
 	store.mu.Lock()
 	defer store.mu.Unlock()
+	cutoff := time.Now().Add(-terminalStatusResendWindow)
 	jobs := make([]persistedPrintJob, 0)
 	for _, entry := range store.jobs {
-		if entry.Status == jobStatusPrinted || entry.Status == jobStatusFailed {
-			jobs = append(jobs, entry)
+		if entry.Status != jobStatusPrinted && entry.Status != jobStatusFailed {
+			continue
 		}
+		if entry.ServerConfirmed || entry.UpdatedAt.Before(cutoff) {
+			continue
+		}
+		jobs = append(jobs, entry)
 	}
 	return jobs
+}
+
+// confirm marks the terminal status of a job as acknowledged by the backend.
+func (store *printJobStore) confirm(jobID string, status string) error {
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	entry, ok := store.jobs[jobID]
+	if !ok || entry.ServerConfirmed || entry.Status != status {
+		return nil
+	}
+	previous := entry
+	entry.ServerConfirmed = true
+	store.jobs[jobID] = entry
+	if err := store.saveLocked(); err != nil {
+		store.jobs[jobID] = previous
+		return err
+	}
+	return nil
+}
+
+// activeJobIDs lists jobs still queued or printing locally (used for the backend queue heartbeat).
+func (store *printJobStore) activeJobIDs() []string {
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	ids := make([]string, 0)
+	for id, entry := range store.jobs {
+		if entry.Status == jobStatusReceived || entry.Status == jobStatusPrinting {
+			ids = append(ids, id)
+		}
+	}
+	sort.Strings(ids)
+	return ids
 }
 
 func (store *printJobStore) saveLocked() error {

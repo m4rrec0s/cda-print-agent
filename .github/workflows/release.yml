@@ -88,16 +88,19 @@ jobs:
         shell: pwsh
         run: |
           $version = "${{ github.ref_name }}"
+          $exePath = "build/bin/PrintAgent-$version.exe"
+          $sha256 = (Get-FileHash -Algorithm SHA256 $exePath).Hash.ToLower()
 
           $body = @{
             version      = $version
             downloadUrl  = "https://github.com/${{ github.repository }}/releases/download/$version/PrintAgent-$version.exe"
             releaseNotes = "Versão $version"
+            sha256       = $sha256
           } | ConvertTo-Json
 
           Invoke-RestMethod `
             -Uri "${{ secrets.API_URL }}/api/agent/version" `
             -Method POST `
-            -Headers @{ "X-Api-Key" = "${{ secrets.AGENT_API_KEY }}" } `
+            -Headers @{ "X-Api-Key" = "${{ secrets.AGENT_API_KEY }}"; "X-Release-Key" = "${{ secrets.AGENT_RELEASE_KEY }}" } `
             -ContentType "application/json" `
             -Body $body

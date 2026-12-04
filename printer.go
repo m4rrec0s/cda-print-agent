@@ -16,9 +16,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/phpdave11/gofpdf"
 )
@@ -804,13 +806,37 @@ func emitJobEvent(
 	})
 }
 
+// safeFileName maps any value to a single safe path component: path separators and characters outside
+// letters, digits, space, '.', '_' and '-' become '-', the result never is "", "." or "..", and it is
+// capped in length. Callers always get a name that cannot escape the directory it is joined to.
 func safeFileName(value string) string {
-	replacer := strings.NewReplacer("\\", "-", "/", "-", ":", "-", "*", "-", "?", "-", "\"", "-", "<", "-", ">", "-", "|", "-")
-	clean := strings.TrimSpace(replacer.Replace(value))
-	if clean == "" {
+	const maxLen = 150
+	var builder strings.Builder
+	for _, r := range value {
+		switch {
+		case unicode.IsLetter(r), unicode.IsDigit(r), r == ' ', r == '.', r == '_', r == '-':
+			builder.WriteRune(r)
+		default:
+			builder.WriteRune('-')
+		}
+	}
+	clean := filepath.Base(builder.String())
+	// Windows ignores trailing dots/spaces; leading dots would make hidden or relative names.
+	clean = strings.Trim(clean, " .")
+	if runes := []rune(clean); len(runes) > maxLen {
+		clean = strings.Trim(string(runes[:maxLen]), " .")
+	}
+	if clean == "" || clean == "." || clean == ".." {
 		return "arquivo"
 	}
 	return clean
+}
+
+var safeJobIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+
+// isSafeJobID rejects job ids that are not a plain identifier (they are used in local paths and file names).
+func isSafeJobID(jobID string) bool {
+	return safeJobIDPattern.MatchString(jobID) && !strings.Contains(jobID, "..")
 }
 
 // PaperSizeInfo represents a paper size supported by a printer
